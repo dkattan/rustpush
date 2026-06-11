@@ -5,13 +5,22 @@ use keystore::KeystoreError;
 use omnisette::AnisetteError;
 #[cfg(feature = "macos-validation-data")]
 use open_absinthe::AbsintheError;
-use openssl::{error::ErrorStack, aes::KeyError};
+use openssl::{aes::KeyError, error::ErrorStack};
 use plist::Value;
 use thiserror::Error;
-use tokio::{sync::{broadcast::{self, error::SendError}, Mutex}, time::error::Elapsed};
+use tokio::{
+    sync::{
+        broadcast::{self, error::SendError},
+        Mutex,
+    },
+    time::error::Elapsed,
+};
 
-use crate::{aps::APSMessage, ids::user::{IDSError, SupportAlert}, util::ResourceFailure};
-
+use crate::{
+    aps::APSMessage,
+    ids::user::{IDSError, SupportAlert},
+    util::ResourceFailure,
+};
 
 #[derive(Error, Debug)]
 pub enum PushError {

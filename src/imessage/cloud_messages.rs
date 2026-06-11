@@ -6,13 +6,30 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::cloud_messages::cloudmessagesp::{
+    ChatProto, MessageProto, MessageProto2, MessageProto3, MessageProto4,
+};
+use crate::cloudkit::{
+    pcs_keys_for_record, record_identifier, CloudKitSession, CloudKitUploadRequest,
+    DeleteRecordOperation, FetchRecordChangesOperation, FetchRecordOperation, FetchedRecords,
+    QueryRecordOperation, SaveRecordOperation, ZoneDeleteOperation, ALL_ASSETS, NO_ASSETS,
+};
+use crate::mmcs::{prepare_put_v2, PreparedPut};
+use crate::pcs::{get_boundary_key, PCSKey, PCSService};
+use crate::util::DebugMutex;
 use backon::{ConstantBuilder, Retryable};
+use bitflags::bitflags;
 use cloudkit_derive::CloudKitRecord;
 use cloudkit_proto::request_operation::header::IsolationLevel;
 use cloudkit_proto::retrieve_changes_response::RecordChange;
 use cloudkit_proto::sealed::PlistKind;
-use cloudkit_proto::{base64_encode, Asset, CloudKitBytes, CloudKitBytesKind, CloudKitEncryptedValue, CloudKitRecord, Date, RecordZoneIdentifier};
+use cloudkit_proto::RecordIdentifier;
+use cloudkit_proto::{
+    base64_encode, Asset, CloudKitBytes, CloudKitBytesKind, CloudKitEncryptedValue, CloudKitRecord,
+    Date, RecordZoneIdentifier,
+};
 use hkdf::Hkdf;
+use log::info;
 use omnisette::AnisetteProvider;
 use openssl::hash::{Hasher, MessageDigest};
 use openssl::pkey::PKey;
@@ -22,22 +39,22 @@ use plist::{Data, Value};
 use prost::Message;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
-use cloudkit_proto::RecordIdentifier;
 use tokio::sync::Mutex;
-use crate::util::DebugMutex;
-use log::info;
 use uuid::Uuid;
-use crate::cloud_messages::cloudmessagesp::{ChatProto, MessageProto, MessageProto2, MessageProto3, MessageProto4};
-use crate::cloudkit::{pcs_keys_for_record, record_identifier, CloudKitSession, CloudKitUploadRequest, DeleteRecordOperation, FetchRecordChangesOperation, FetchRecordOperation, FetchedRecords, QueryRecordOperation, SaveRecordOperation, ZoneDeleteOperation, ALL_ASSETS, NO_ASSETS};
-use crate::mmcs::{prepare_put_v2, PreparedPut};
-use crate::pcs::{get_boundary_key, PCSKey, PCSService};
-use bitflags::bitflags;
 
 use crate::keychain::KeychainClient;
-use crate::util::{base64_decode, bin_deserialize, bin_serialize, bin_deserialize_opt_vec, proto_serialize_opt, proto_deserialize_opt, bin_serialize_opt_vec, coder_encode_flattened, decode_hex, encode_hex, gzip, plist_to_bin, ungzip, NSAttributedString, NSDictionaryTypedCoder, NSNumber, NSString, StreamTypedCoder};
+use crate::util::{
+    base64_decode, bin_deserialize, bin_deserialize_opt_vec, bin_serialize, bin_serialize_opt_vec,
+    coder_encode_flattened, decode_hex, encode_hex, gzip, plist_to_bin, proto_deserialize_opt,
+    proto_serialize_opt, ungzip, NSAttributedString, NSDictionaryTypedCoder, NSNumber, NSString,
+    StreamTypedCoder,
+};
+use crate::{
+    cloudkit::{CloudKitClient, CloudKitContainer, CloudKitOpenContainer},
+    PushError,
+};
 use crate::{Attachment, AttachmentType, FileContainer};
 use cloudkit_proto::CloudKitEncryptor;
-use crate::{cloudkit::{CloudKitClient, CloudKitContainer, CloudKitOpenContainer}, PushError};
 
 pub const MESSAGES_SERVICE: PCSService = PCSService {
     name: "Messages3",
@@ -121,7 +138,6 @@ bitflags! {
     }
 }
 
-
 // gp and gpid (group photo and group photo id)
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -156,7 +172,11 @@ pub struct MessageEditRange {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct MessageSummaryInfo {
     pub ams: Option<String>,
-    #[serde(serialize_with = "bin_serialize_opt_vec", deserialize_with = "bin_deserialize_opt_vec", default)]
+    #[serde(
+        serialize_with = "bin_serialize_opt_vec",
+        deserialize_with = "bin_deserialize_opt_vec",
+        default
+    )]
     pub ampt: Option<Vec<u8>>, // am part (full text part of ams)
     pub amc: Option<u32>,
     pub amb: Option<String>, // balloon id
@@ -259,11 +279,19 @@ pub struct CloudChat {
     pub guid: String,
     #[cloudkit(rename = "name")]
     pub display_name: Option<String>,
-    #[serde(default, serialize_with = "proto_serialize_opt_gzip", deserialize_with = "proto_deserialize_opt_gzip")]
+    #[serde(
+        default,
+        serialize_with = "proto_serialize_opt_gzip",
+        deserialize_with = "proto_deserialize_opt_gzip"
+    )]
     pub proto001: Option<GZipWrapper<ChatProto>>,
     #[cloudkit(rename = "gpid")]
     pub group_photo_guid: Option<String>,
-    #[serde(default, serialize_with = "proto_serialize_opt", deserialize_with = "proto_deserialize_opt")]
+    #[serde(
+        default,
+        serialize_with = "proto_serialize_opt",
+        deserialize_with = "proto_deserialize_opt"
+    )]
     #[cloudkit(rename = "gp")]
     pub group_photo: Option<Asset>,
 }
@@ -276,7 +304,9 @@ where
     use serde::de::Error;
     let s: Option<Data> = Deserialize::deserialize(d)?;
     Ok(if let Some(s) = s {
-        Some(GZipWrapper(T::decode(&mut Cursor::new(s.as_ref())).map_err(Error::custom)?))
+        Some(GZipWrapper(
+            T::decode(&mut Cursor::new(s.as_ref())).map_err(Error::custom)?,
+        ))
     } else {
         None
     })
@@ -287,7 +317,9 @@ where
     S: Serializer,
     T: Message,
 {
-    x.as_ref().map(|a| Data::new(a.encode_to_vec())).serialize(s)
+    x.as_ref()
+        .map(|a| Data::new(a.encode_to_vec()))
+        .serialize(s)
 }
 
 #[derive(CloudKitRecord, Debug, Default, Clone)]
@@ -298,7 +330,7 @@ pub struct CloudMessageSummary {
     #[cloudkit(rename = "chatEncryptedv2")]
     pub chat_summary: Vec<i64>,
     #[cloudkit(rename = "attachment")]
-    pub attachment_summary: Vec<i64>
+    pub attachment_summary: Vec<i64>,
 }
 
 impl CloudMessageSummary {
@@ -340,14 +372,23 @@ pub struct CloudMessage {
 }
 
 impl CloudKitEncryptedValue for MessageFlags {
-    fn from_value_encrypted(value: &cloudkit_proto::record::field::Value, encryptor: &impl CloudKitEncryptor, field_name: &str) -> Option<Self>
-        where
-            Self: Sized {
-        
-        i64::from_value_encrypted(value, encryptor, field_name).map(|v| MessageFlags::from_bits_truncate(v))
+    fn from_value_encrypted(
+        value: &cloudkit_proto::record::field::Value,
+        encryptor: &impl CloudKitEncryptor,
+        field_name: &str,
+    ) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        i64::from_value_encrypted(value, encryptor, field_name)
+            .map(|v| MessageFlags::from_bits_truncate(v))
     }
 
-    fn to_value_encrypted(&self, encryptor: &impl CloudKitEncryptor, field_name: &str) -> Option<cloudkit_proto::record::field::Value> {
+    fn to_value_encrypted(
+        &self,
+        encryptor: &impl CloudKitEncryptor,
+        field_name: &str,
+    ) -> Option<cloudkit_proto::record::field::Value> {
         self.bits().to_value_encrypted(encryptor, field_name)
     }
 }
@@ -385,38 +426,37 @@ pub struct MMCSAttachmentMeta {
     pub name: Option<String>,
 }
 
-
 impl Into<Option<MMCSAttachmentMeta>> for &Attachment {
     fn into(self) -> Option<MMCSAttachmentMeta> {
         match &self.a_type {
-            AttachmentType::Inline(_inline) => Some(MMCSAttachmentMeta { 
-                mmcs_signature_hex: None, 
-                decryption_key: None, 
-                mmcs_owner: None, 
-                mmcs_url: None, 
+            AttachmentType::Inline(_inline) => Some(MMCSAttachmentMeta {
+                mmcs_signature_hex: None,
+                decryption_key: None,
+                mmcs_owner: None,
+                mmcs_url: None,
 
                 inline_attachment: Some("ia-0".to_string()),
                 message_part: Some("0".to_string()),
 
-                file_size: Some(NumOrString::Num(_inline.len() as u32)), 
-                uti_type: Some(self.uti_type.clone()), 
+                file_size: Some(NumOrString::Num(_inline.len() as u32)),
+                uti_type: Some(self.uti_type.clone()),
                 mime_type: Some(self.mime.clone()),
-                name: Some(self.name.clone())
+                name: Some(self.name.clone()),
             }),
-            AttachmentType::MMCS(mmcs) => Some(MMCSAttachmentMeta { 
-                mmcs_signature_hex: Some(encode_hex(&mmcs.signature)), 
-                decryption_key: Some(encode_hex(&mmcs.key)), 
-                mmcs_owner: Some(mmcs.object.clone()), 
-                mmcs_url: Some(mmcs.url.clone()), 
+            AttachmentType::MMCS(mmcs) => Some(MMCSAttachmentMeta {
+                mmcs_signature_hex: Some(encode_hex(&mmcs.signature)),
+                decryption_key: Some(encode_hex(&mmcs.key)),
+                mmcs_owner: Some(mmcs.object.clone()),
+                mmcs_url: Some(mmcs.url.clone()),
 
                 inline_attachment: None,
                 message_part: None,
 
-                file_size: Some(NumOrString::Num(mmcs.size as u32)), 
-                uti_type: Some(self.uti_type.clone()), 
+                file_size: Some(NumOrString::Num(mmcs.size as u32)),
+                uti_type: Some(self.uti_type.clone()),
                 mime_type: Some(self.mime.clone()),
-                name: Some(self.name.clone())
-            })
+                name: Some(self.name.clone()),
+            }),
         }
     }
 }
@@ -494,50 +534,72 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
     pub async fn get_container(&self) -> Result<Arc<CloudKitOpenContainer<'static, P>>, PushError> {
         let mut locked = self.container.lock().await;
         if let Some(container) = &*locked {
-            return Ok(container.clone())
+            return Ok(container.clone());
         }
-        *locked = Some(Arc::new(MESSAGES_CONTAINER.init(self.client.clone()).await?));
-        return Ok(locked.clone().unwrap())
+        *locked = Some(Arc::new(
+            MESSAGES_CONTAINER.init(self.client.clone()).await?,
+        ));
+        return Ok(locked.clone().unwrap());
     }
 
-    async fn sync_records<T: CloudKitRecord>(&self, zone: &str, continuation_token: Option<Vec<u8>>) -> Result<(Vec<u8>, HashMap<String, Option<T>>, i32), PushError> {
+    async fn sync_records<T: CloudKitRecord>(
+        &self,
+        zone: &str,
+        continuation_token: Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, HashMap<String, Option<T>>, i32), PushError> {
         info!("Getting records");
         let container = self.get_container().await?;
 
         let zone = container.private_zone(zone.to_string());
         info!("Getting encryption config");
-        let key = container.get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE).await?;
+        let key = container
+            .get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE)
+            .await?;
         info!("Got encryption config");
-        let (_assets, response) = container.perform(&CloudKitSession::new(),
-            FetchRecordChangesOperation(cloudkit_proto::RetrieveChangesRequest { 
-                sync_continuation_token: continuation_token, 
-                zone_identifier: Some(zone.clone()), 
-                requested_changes_types: Some(3), // figure out 
-                assets_to_download: Some(NO_ASSETS.clone()), 
-                newest_first: Some(true),
-                ..Default::default()
-            })).await?;
+        let (_assets, response) = container
+            .perform(
+                &CloudKitSession::new(),
+                FetchRecordChangesOperation(cloudkit_proto::RetrieveChangesRequest {
+                    sync_continuation_token: continuation_token,
+                    zone_identifier: Some(zone.clone()),
+                    requested_changes_types: Some(3), // figure out
+                    assets_to_download: Some(NO_ASSETS.clone()),
+                    newest_first: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await?;
 
         let mut results = HashMap::new();
 
         info!("Getting response");
 
         for change in &response.change {
-            let identifier = change.identifier.as_ref().unwrap().value.as_ref().unwrap().name().to_string();
+            let identifier = change
+                .identifier
+                .as_ref()
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap()
+                .name()
+                .to_string();
 
             let Some(record) = &change.record else {
                 results.insert(identifier, None);
                 continue;
             };
-            if record.r#type.as_ref().unwrap().name() != T::record_type() { continue }
+            if record.r#type.as_ref().unwrap().name() != T::record_type() {
+                continue;
+            }
 
             let pcskey = match pcs_keys_for_record(&record, &key) {
                 Ok(key) => key,
                 Err(PushError::PCSRecordKeyMissing) => {
                     container.clear_cache_zone_encryption_config(&zone).await;
-                    return Err(PushError::PCSRecordKeyMissing)
-                },
-                Err(e) => return Err(e)
+                    return Err(PushError::PCSRecordKeyMissing);
+                }
+                Err(e) => return Err(e),
             };
             let item = T::from_record_encrypted(&record.record_field, Some(&pcskey));
 
@@ -546,14 +608,24 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
 
         info!("Getting finish");
 
-        Ok((response.sync_continuation_token().to_vec(), results, response.status()))
+        Ok((
+            response.sync_continuation_token().to_vec(),
+            results,
+            response.status(),
+        ))
     }
 
-    async fn save_records<T: CloudKitRecord>(&self, zone: &str, records: HashMap<String, T>) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
+    async fn save_records<T: CloudKitRecord>(
+        &self,
+        zone: &str,
+        records: HashMap<String, T>,
+    ) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
         let container = self.get_container().await?;
 
         let zone = container.private_zone(zone.to_string());
-        let key = container.get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE).await?;
+        let key = container
+            .get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE)
+            .await?;
 
         let mut results = HashMap::new();
         let records = records.into_iter().collect::<Vec<_>>();
@@ -562,20 +634,43 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
             let mut operations = vec![];
             let mut ids = vec![];
             for (record_id, chat) in batch {
-                operations.push(SaveRecordOperation::new(record_identifier(zone.clone(), &record_id), chat, Some(&key), true));
+                operations.push(SaveRecordOperation::new(
+                    record_identifier(zone.clone(), &record_id),
+                    chat,
+                    Some(&key),
+                    true,
+                ));
                 ids.push(record_id.clone());
             }
 
-            let mut result: HashMap<usize, Result<(), PushError>> = match container.perform_operations(&CloudKitSession::new(), &operations, IsolationLevel::Operation).await {
-                Ok(item) => item.into_iter().map(|i| i.map(|_| ())).enumerate().collect(),
+            let mut result: HashMap<usize, Result<(), PushError>> = match container
+                .perform_operations(
+                    &CloudKitSession::new(),
+                    &operations,
+                    IsolationLevel::Operation,
+                )
+                .await
+            {
+                Ok(item) => item
+                    .into_iter()
+                    .map(|i| i.map(|_| ()))
+                    .enumerate()
+                    .collect(),
                 Err(e) => {
                     let joined = Arc::new(e);
-                    results.extend(ids.into_iter().map(|r| (r, Err(PushError::BatchError(joined.clone())))));
+                    results.extend(
+                        ids.into_iter()
+                            .map(|r| (r, Err(PushError::BatchError(joined.clone())))),
+                    );
                     continue;
                 }
             };
 
-            results.extend(ids.into_iter().enumerate().map(|(idx, r)| (r, result.remove(&idx).unwrap())));
+            results.extend(
+                ids.into_iter()
+                    .enumerate()
+                    .map(|(idx, r)| (r, result.remove(&idx).unwrap())),
+            );
         }
 
         Ok(results)
@@ -589,11 +684,26 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
         for batch in records.chunks(256) {
             let mut operations = vec![];
             for record_id in batch {
-                operations.push(DeleteRecordOperation::new(record_identifier(zone.clone(), record_id)));
+                operations.push(DeleteRecordOperation::new(record_identifier(
+                    zone.clone(),
+                    record_id,
+                )));
             }
             (|| async {
-                container.perform_operations_checked(&CloudKitSession::new(), &operations, IsolationLevel::Operation).await
-            }).retry(&ConstantBuilder::default().with_delay(Duration::from_secs(5)).with_max_times(3)).await?;
+                container
+                    .perform_operations_checked(
+                        &CloudKitSession::new(),
+                        &operations,
+                        IsolationLevel::Operation,
+                    )
+                    .await
+            })
+            .retry(
+                &ConstantBuilder::default()
+                    .with_delay(Duration::from_secs(5))
+                    .with_max_times(3),
+            )
+            .await?;
         }
 
         Ok(())
@@ -605,26 +715,39 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
         let zone = container.private_zone(zone.to_string());
 
         let session = CloudKitSession::new();
-        let (mut results, _assets) = container.perform(&session, QueryRecordOperation::new(
-            &ALL_ASSETS,
-            zone,
-            cloudkit_proto::Query {
-                types: vec![crate::cloudkit_proto::record::Type { name: Some("MessagesSummary".to_string()) }],
-                filters: vec![],
-                sorts: vec![],
-                distinct: None,
-                query_operator: None,
-            }
-        )).await?;
+        let (mut results, _assets) = container
+            .perform(
+                &session,
+                QueryRecordOperation::new(
+                    &ALL_ASSETS,
+                    zone,
+                    cloudkit_proto::Query {
+                        types: vec![crate::cloudkit_proto::record::Type {
+                            name: Some("MessagesSummary".to_string()),
+                        }],
+                        filters: vec![],
+                        sorts: vec![],
+                        distinct: None,
+                        query_operator: None,
+                    },
+                ),
+            )
+            .await?;
 
         Ok(if !results.is_empty() {
             results.remove(0).result
-        } else { Default::default() })
+        } else {
+            Default::default()
+        })
     }
 
     pub async fn count_records(&self) -> Result<CloudMessageSummary, PushError> {
         let mut def = CloudMessageSummary::default();
-        for zone in ["chatManateeZone", "messageManateeZone", "attachmentManateeZone"] {
+        for zone in [
+            "chatManateeZone",
+            "messageManateeZone",
+            "attachmentManateeZone",
+        ] {
             def = def.merge(self.count_zone_records(zone).await?);
         }
         Ok(def)
@@ -634,28 +757,58 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
         let container = self.get_container().await?;
 
         container.keys.lock().await.clear();
-        
-        container.perform_operations_checked(&CloudKitSession::new(), &[
-            ZoneDeleteOperation::new(container.private_zone("chatManateeZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("messageManateeZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("attachmentManateeZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("chat1ManateeZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("messageUpdateZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("recoverableMessageDeleteZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("scheduledMessageZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("chatBotMessageZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("chatBotAttachmentZone".to_string())),
-            ZoneDeleteOperation::new(container.private_zone("chatBotRecoverableMessageDeleteZone".to_string())),
 
-        ], IsolationLevel::Operation).await?;
+        container
+            .perform_operations_checked(
+                &CloudKitSession::new(),
+                &[
+                    ZoneDeleteOperation::new(container.private_zone("chatManateeZone".to_string())),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("messageManateeZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("attachmentManateeZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("chat1ManateeZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("messageUpdateZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("recoverableMessageDeleteZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("scheduledMessageZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("chatBotMessageZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("chatBotAttachmentZone".to_string()),
+                    ),
+                    ZoneDeleteOperation::new(
+                        container.private_zone("chatBotRecoverableMessageDeleteZone".to_string()),
+                    ),
+                ],
+                IsolationLevel::Operation,
+            )
+            .await?;
         Ok(())
     }
 
-    pub async fn sync_chats(&self, continuation_token: Option<Vec<u8>>) -> Result<(Vec<u8>, HashMap<String, Option<CloudChat>>, i32), PushError> {
-        self.sync_records("chatManateeZone", continuation_token).await
+    pub async fn sync_chats(
+        &self,
+        continuation_token: Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, HashMap<String, Option<CloudChat>>, i32), PushError> {
+        self.sync_records("chatManateeZone", continuation_token)
+            .await
     }
 
-    pub async fn save_chats(&self, chats: HashMap<String, CloudChat>) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
+    pub async fn save_chats(
+        &self,
+        chats: HashMap<String, CloudChat>,
+    ) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
         self.save_records("chatManateeZone", chats).await
     }
 
@@ -663,11 +816,18 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
         self.delete_records("chatManateeZone", chats).await
     }
 
-    pub async fn sync_messages(&self, continuation_token: Option<Vec<u8>>) -> Result<(Vec<u8>, HashMap<String, Option<CloudMessage>>, i32), PushError> {
-        self.sync_records("messageManateeZone", continuation_token).await
+    pub async fn sync_messages(
+        &self,
+        continuation_token: Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, HashMap<String, Option<CloudMessage>>, i32), PushError> {
+        self.sync_records("messageManateeZone", continuation_token)
+            .await
     }
 
-    pub async fn save_messages(&self, messages: HashMap<String, CloudMessage>) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
+    pub async fn save_messages(
+        &self,
+        messages: HashMap<String, CloudMessage>,
+    ) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
         self.save_records("messageManateeZone", messages).await
     }
 
@@ -675,75 +835,171 @@ impl<P: AnisetteProvider> CloudMessagesClient<P> {
         self.delete_records("messageManateeZone", messages).await
     }
 
-    pub async fn sync_attachments(&self, continuation_token: Option<Vec<u8>>) -> Result<(Vec<u8>, HashMap<String, Option<CloudAttachment>>, i32), PushError> {
-        self.sync_records("attachmentManateeZone", continuation_token).await
+    pub async fn sync_attachments(
+        &self,
+        continuation_token: Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, HashMap<String, Option<CloudAttachment>>, i32), PushError> {
+        self.sync_records("attachmentManateeZone", continuation_token)
+            .await
     }
 
-    pub async fn save_attachments(&self, attachments: HashMap<String, CloudAttachment>) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
-        self.save_records("attachmentManateeZone", attachments).await
+    pub async fn save_attachments(
+        &self,
+        attachments: HashMap<String, CloudAttachment>,
+    ) -> Result<HashMap<String, Result<(), PushError>>, PushError> {
+        self.save_records("attachmentManateeZone", attachments)
+            .await
     }
 
     pub async fn delete_attachments(&self, attachments: &[String]) -> Result<(), PushError> {
-        self.delete_records("attachmentManateeZone", attachments).await
+        self.delete_records("attachmentManateeZone", attachments)
+            .await
     }
 
-    pub async fn prepare_file<T: Read + Send + Sync>(&self, file: T) -> Result<PreparedPut, PushError> {
-        Ok(prepare_put_v2(FileContainer::new(file), &get_boundary_key(&MESSAGES_SERVICE, &self.keychain).await?).await?)
+    pub async fn prepare_file<T: Read + Send + Sync>(
+        &self,
+        file: T,
+    ) -> Result<PreparedPut, PushError> {
+        Ok(prepare_put_v2(
+            FileContainer::new(file),
+            &get_boundary_key(&MESSAGES_SERVICE, &self.keychain).await?,
+        )
+        .await?)
     }
 
-    pub async fn download_attachment<T: Write + Send + Sync>(&self, files: HashMap<String, T>) -> Result<(), PushError> {
+    pub async fn download_attachment<T: Write + Send + Sync>(
+        &self,
+        files: HashMap<String, T>,
+    ) -> Result<(), PushError> {
         let container = self.get_container().await?;
         let zone = container.private_zone("attachmentManateeZone".to_string());
-        let key = container.get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE).await?;
+        let key = container
+            .get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE)
+            .await?;
 
-        let invoke = container.perform_operations(&CloudKitSession::new(), 
-            &FetchRecordOperation::many(&ALL_ASSETS, &zone, &files.keys().cloned().collect::<Vec<_>>()), IsolationLevel::Operation).await?;
+        let invoke = container
+            .perform_operations(
+                &CloudKitSession::new(),
+                &FetchRecordOperation::many(
+                    &ALL_ASSETS,
+                    &zone,
+                    &files.keys().cloned().collect::<Vec<_>>(),
+                ),
+                IsolationLevel::Operation,
+            )
+            .await?;
         let records = FetchedRecords::new(&invoke);
 
-        let record: Vec<CloudAttachment> = files.keys().map(|f| records.get_record(f, Some(&key))).collect::<Vec<_>>();
+        let record: Vec<CloudAttachment> = files
+            .keys()
+            .map(|f| records.get_record(f, Some(&key)))
+            .collect::<Vec<_>>();
 
-        container.get_assets(&records.assets, record.iter().map(|i| &i.lqa).zip(files.into_values()).collect::<Vec<_>>()).await?;
+        container
+            .get_assets(
+                &records.assets,
+                record
+                    .iter()
+                    .map(|i| &i.lqa)
+                    .zip(files.into_values())
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
         Ok(())
     }
 
-    pub async fn download_group_photo<T: Write + Send + Sync>(&self, files: HashMap<String, T>) -> Result<(), PushError> {
+    pub async fn download_group_photo<T: Write + Send + Sync>(
+        &self,
+        files: HashMap<String, T>,
+    ) -> Result<(), PushError> {
         let container = self.get_container().await?;
         let zone = container.private_zone("chatManateeZone".to_string());
-        let key = container.get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE).await?;
+        let key = container
+            .get_zone_encryption_config(&zone, &self.keychain, &MESSAGES_SERVICE)
+            .await?;
 
-        let invoke = container.perform_operations(&CloudKitSession::new(), 
-            &FetchRecordOperation::many(&ALL_ASSETS, &zone, &files.keys().cloned().collect::<Vec<_>>()), IsolationLevel::Operation).await?;
+        let invoke = container
+            .perform_operations(
+                &CloudKitSession::new(),
+                &FetchRecordOperation::many(
+                    &ALL_ASSETS,
+                    &zone,
+                    &files.keys().cloned().collect::<Vec<_>>(),
+                ),
+                IsolationLevel::Operation,
+            )
+            .await?;
         let records = FetchedRecords::new(&invoke);
-        let record: Vec<CloudChat> = files.keys().map(|f| records.get_record(f, Some(&key))).collect::<Vec<_>>();
+        let record: Vec<CloudChat> = files
+            .keys()
+            .map(|f| records.get_record(f, Some(&key)))
+            .collect::<Vec<_>>();
 
         if record.iter().any(|r| r.group_photo.is_none()) {
-            return Err(PushError::MissingGroupPhoto)
+            return Err(PushError::MissingGroupPhoto);
         }
 
-        container.get_assets(&records.assets, record.iter().map(|i| i.group_photo.as_ref().expect("No group photo!")).zip(files.into_values()).collect::<Vec<_>>()).await?;
+        container
+            .get_assets(
+                &records.assets,
+                record
+                    .iter()
+                    .map(|i| i.group_photo.as_ref().expect("No group photo!"))
+                    .zip(files.into_values())
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
         Ok(())
     }
 
     // files is (prepared, file, record_id)
-    pub async fn upload_attachments<T: Read + Send + Sync>(&self, files: Vec<(PreparedPut, T, String)>) -> Result<Vec<cloudkit_proto::Asset>, PushError> {
+    pub async fn upload_attachments<T: Read + Send + Sync>(
+        &self,
+        files: Vec<(PreparedPut, T, String)>,
+    ) -> Result<Vec<cloudkit_proto::Asset>, PushError> {
         let container = self.get_container().await?;
-        Ok(container.upload_asset(&CloudKitSession::new(), &container.private_zone("attachmentManateeZone".to_string()), files.into_iter().map(|f| CloudKitUploadRequest {
-            file: Some(f.1),
-            record_id: f.2,
-            field: "lqa",
-            record_type: CloudAttachment::record_type(),
-            prepared: f.0,
-        }).collect()).await?.remove("lqa").unwrap_or_default())
+        Ok(container
+            .upload_asset(
+                &CloudKitSession::new(),
+                &container.private_zone("attachmentManateeZone".to_string()),
+                files
+                    .into_iter()
+                    .map(|f| CloudKitUploadRequest {
+                        file: Some(f.1),
+                        record_id: f.2,
+                        field: "lqa",
+                        record_type: CloudAttachment::record_type(),
+                        prepared: f.0,
+                    })
+                    .collect(),
+            )
+            .await?
+            .remove("lqa")
+            .unwrap_or_default())
     }
 
-    pub async fn upload_group_photo<T: Read + Send + Sync>(&self, files: Vec<(PreparedPut, T, String)>) -> Result<Vec<cloudkit_proto::Asset>, PushError> {
+    pub async fn upload_group_photo<T: Read + Send + Sync>(
+        &self,
+        files: Vec<(PreparedPut, T, String)>,
+    ) -> Result<Vec<cloudkit_proto::Asset>, PushError> {
         let container = self.get_container().await?;
-        Ok(container.upload_asset(&CloudKitSession::new(), &container.private_zone("chatManateeZone".to_string()), files.into_iter().map(|f| CloudKitUploadRequest {
-            file: Some(f.1),
-            record_id: f.2,
-            field: "gp",
-            record_type: CloudChat::record_type(),
-            prepared: f.0,
-        }).collect()).await?.remove("gp").unwrap_or_default())
+        Ok(container
+            .upload_asset(
+                &CloudKitSession::new(),
+                &container.private_zone("chatManateeZone".to_string()),
+                files
+                    .into_iter()
+                    .map(|f| CloudKitUploadRequest {
+                        file: Some(f.1),
+                        record_id: f.2,
+                        field: "gp",
+                        record_type: CloudChat::record_type(),
+                        prepared: f.0,
+                    })
+                    .collect(),
+            )
+            .await?
+            .remove("gp")
+            .unwrap_or_default())
     }
 }
